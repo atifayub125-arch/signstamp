@@ -1,0 +1,427 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SignStamp">
+<title>SignStamp</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px -apple-system,sans-serif;background:#e9ebef;color:#111;padding:calc(60px + env(safe-area-inset-top)) 8px 170px}
+header,footer{position:fixed;left:0;right:0;background:#fff;z-index:10;box-shadow:0 0 8px #0002}
+header{top:0;padding:calc(8px + env(safe-area-inset-top)) 8px 8px;display:flex;gap:6px}
+footer{bottom:0;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
+.btn,button,select{font:inherit;border:0;border-radius:9px;background:#e6efff;color:#0645ad;padding:9px 12px}
+.primary{background:#0a63e0;color:#fff}
+input[type=file]{display:none}
+.row{display:flex;gap:6px;overflow-x:auto;align-items:center;white-space:nowrap}
+#lib{min-height:74px;margin-top:6px}
+.card{position:relative;flex:0 0 100px;height:70px;border:1px solid #ccd;border-radius:8px;text-align:center;font-size:11px;overflow:hidden}
+.card img{width:90%;height:48px;object-fit:contain;display:block;margin:2px auto}
+.card b{position:absolute;top:0;right:5px;color:#c00;font-size:18px}
+.page{position:relative;margin:0 auto 10px;background:#fff;box-shadow:0 1px 5px #0003}
+.page canvas{position:absolute;inset:0;width:100%;height:100%}
+.item{position:absolute;touch-action:none;z-index:2;user-select:none;-webkit-user-select:none}
+.item img{width:100%;display:block;pointer-events:none;-webkit-touch-callout:none}
+.item.sel{outline:2px dashed #0a63e0}
+.h{display:none;position:absolute;width:30px;height:30px;border-radius:50%;background:#0a63e0;color:#fff;text-align:center;line-height:30px;font-size:16px}
+.sel .h{display:block}
+.del{top:-32px;left:-15px;background:#c00}.dup{top:-32px;left:calc(50% - 15px)}
+.rot{top:-32px;right:-15px}.size{bottom:-32px;right:-15px}
+dialog{width:94vw;max-width:520px;border:0;border-radius:14px;padding:12px}
+dialog canvas{max-width:100%;max-height:28vh;display:block;margin:6px auto;border:1px solid #ccd;touch-action:none}
+.checker{background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/16px 16px}
+label.f{display:block;margin:6px 0}
+input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<header>
+  <label class="btn">Open<input id="open" type="file" accept="application/pdf,image/*"></label>
+  <button id="zo">−</button><button id="zi">+</button>
+  <span style="flex:1"></span>
+  <button id="save" class="primary">Save PDF</button>
+</header>
+
+<main id="pages"><p style="text-align:center">Tap <b>Open</b> to choose a PDF or document photo.</p></main>
+
+<footer>
+  <div class="row">
+    <select id="kind"><option value="sign">Signature</option><option value="stamp">Stamp</option></select>
+    <label class="btn">Scan<input class="pick" type="file" accept="image/*" capture="environment"></label>
+    <label class="btn">Photo<input class="pick" type="file" accept="image/*"></label>
+    <button id="draw">Draw</button>
+    <button id="backup">Backup</button>
+    <label class="btn">Restore<input id="restore" type="file" accept=".json,application/json"></label>
+  </div>
+  <div class="row" id="lib"></div>
+</footer>
+
+<dialog id="editor">
+  <div>Drag on the photo to crop:</div>
+  <canvas id="src"></canvas>
+  <canvas id="out" class="checker"></canvas>
+  <label class="f"><input id="rm" type="checkbox" checked> Remove background</label>
+  <label class="f">Cleanup<input id="th" type="range" min="3" max="60" value="18"></label>
+  <label class="f">Darkness<input id="dk" type="range" min="0" max="80" value="20"></label>
+  <label class="f">Ink <select id="ink"><option value="">Original</option><option value="0,0,0">Black</option><option value="20,50,160">Blue</option></select></label>
+  <input id="name" placeholder="Name" style="font:inherit;width:100%;padding:8px">
+  <p><button id="keep" class="primary">Save</button> <button class="close">Cancel</button></p>
+</dialog>
+
+<dialog id="pad">
+  <div>Sign with your finger:</div>
+  <canvas id="sig" width="900" height="450" style="width:100%"></canvas>
+  <p><button id="useSig" class="primary">Save</button> <button id="clear">Clear</button> <button class="close">Cancel</button></p>
+</dialog>
+
+<dialog id="ready">
+  <p>Your file is ready.</p>
+  <p><button id="share" class="primary">Share / Save</button> <button class="close">Close</button></p>
+</dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+let bytes, pdf, fileName, zoom = 1, items = [], selected, photo, crop, outFile, observer;
+
+/* ---------- storage ---------- */
+const dbp = new Promise((ok, no) => {
+  const r = indexedDB.open('signstamp', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('marks', {keyPath:'id'});
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+async function db(mode, fn) {
+  const d = await dbp;
+  return new Promise((ok, no) => {
+    const t = d.transaction('marks', mode), q = fn(t.objectStore('marks'));
+    t.oncomplete = () => ok(q.result); t.onerror = () => no(t.error);
+  });
+}
+const allMarks = () => db('readonly', s => s.getAll());
+const putMark = m => db('readwrite', s => s.put(m));
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+async function showLib() {
+  $('#lib').innerHTML = '';
+  for (const m of await allMarks()) {
+    const c = document.createElement('div');
+    c.className = 'card';
+    c.innerHTML = '<img><span></span><b>×</b>';
+    c.querySelector('img').src = m.data;
+    c.querySelector('span').textContent = m.name;
+    c.onclick = () => place(m);
+    c.querySelector('b').onclick = async e => {
+      e.stopPropagation();
+      if (confirm('Delete ' + m.name + '?')) { await db('readwrite', s => s.delete(m.id)); showLib(); }
+    };
+    $('#lib').append(c);
+  }
+}
+
+/* ---------- images ---------- */
+function canvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
+}
+function loadImage(file) {
+  return new Promise((ok, no) => {
+    const i = new Image(), u = URL.createObjectURL(file);
+    i.onload = () => { URL.revokeObjectURL(u); ok(i); };
+    i.onerror = no; i.src = u;
+  });
+}
+function scaled(img, max) {
+  const k = Math.min(1, max / Math.max(img.width, img.height));
+  const c = canvas(img.width * k, img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+// estimate paper colour so shadows and uneven light are removed too
+function paper(c) {
+  const s = canvas(100, 100 * c.height / c.width), x = s.getContext('2d');
+  x.drawImage(c, 0, 0, s.width, s.height);
+  const a = x.getImageData(0, 0, s.width, s.height), b = x.createImageData(s.width, s.height);
+  for (let y = 0; y < s.height; y++) for (let i = 0; i < s.width; i++) {
+    const p = (y * s.width + i) * 4, m = [0,0,0];
+    for (let v = Math.max(0,y-4); v <= Math.min(s.height-1,y+4); v++)
+      for (let u = Math.max(0,i-4); u <= Math.min(s.width-1,i+4); u++)
+        for (let k = 0; k < 3; k++) m[k] = Math.max(m[k], a.data[(v*s.width+u)*4+k]);
+    b.data.set([...m, 255], p);
+  }
+  x.putImageData(b, 0, 0);
+  const full = canvas(c.width, c.height), f = full.getContext('2d');
+  f.drawImage(s, 0, 0, c.width, c.height);
+  return f.getImageData(0, 0, c.width, c.height).data;
+}
+function trim(c) {
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let l = c.width, t = c.height, r = -1, b = -1;
+  for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++)
+    if (d[(y*c.width+x)*4+3] > 40) {
+      l = Math.min(l,x); r = Math.max(r,x); t = Math.min(t,y); b = Math.max(b,y);
+    }
+  if (r < 0) return null;
+  const o = canvas(r-l+9, b-t+9);
+  o.getContext('2d').drawImage(c, l, t, r-l+1, b-t+1, 4, 4, r-l+1, b-t+1);
+  return o;
+}
+function clean() {
+  const src = canvas(crop.w, crop.h), x = src.getContext('2d');
+  x.drawImage(photo, crop.x, crop.y, crop.w, crop.h, 0, 0, src.width, src.height);
+  const img = x.getImageData(0, 0, src.width, src.height), d = img.data;
+  if ($('#rm').checked) {
+    const bg = paper(src), th = $('#th').value / 100, dk = 1 - $('#dk').value / 100;
+    const ink = $('#ink').value && $('#ink').value.split(',').map(Number);
+    for (let p = 0; p < d.length; p += 4) {
+      let diff = 0;
+      for (let k = 0; k < 3; k++) diff = Math.max(diff, (bg[p+k] - d[p+k]) / (bg[p+k] || 1));
+      const a = Math.min(1, Math.max(0, (diff - th) / .15));
+      for (let k = 0; k < 3; k++)
+        d[p+k] = ink ? ink[k] : Math.min(255, d[p+k] / (bg[p+k] || 1) * 255) * dk;
+      d[p+3] *= a;
+    }
+    x.putImageData(img, 0, 0);
+  }
+  const t = trim(src), o = $('#out');
+  o.width = t ? t.width : 1; o.height = t ? t.height : 1;
+  if (t) o.getContext('2d').drawImage(t, 0, 0);
+}
+function drawSrc() {
+  const s = $('#src'), x = s.getContext('2d');
+  s.width = photo.width; s.height = photo.height;
+  x.drawImage(photo, 0, 0);
+  x.strokeStyle = '#0a63e0'; x.lineWidth = photo.width / 150;
+  x.strokeRect(crop.x, crop.y, crop.w, crop.h);
+}
+document.querySelectorAll('.pick').forEach(input => input.onchange = async () => {
+  const f = input.files[0]; input.value = '';
+  if (!f) return;
+  photo = scaled(await loadImage(f), 1200);
+  crop = {x:0, y:0, w:photo.width, h:photo.height};
+  $('#name').value = '';
+  $('#editor').showModal(); drawSrc(); clean();
+});
+let start;
+const pos = (e, c) => {
+  const r = c.getBoundingClientRect();
+  return {x: Math.max(0, Math.min(c.width, (e.clientX-r.left) * c.width / r.width)),
+          y: Math.max(0, Math.min(c.height, (e.clientY-r.top) * c.height / r.height))};
+};
+$('#src').onpointerdown = e => { start = pos(e, $('#src')); $('#src').setPointerCapture(e.pointerId); };
+$('#src').onpointermove = e => {
+  if (!start) return;
+  const p = pos(e, $('#src'));
+  crop = {x:Math.min(p.x,start.x), y:Math.min(p.y,start.y), w:Math.abs(p.x-start.x), h:Math.abs(p.y-start.y)};
+  drawSrc();
+};
+$('#src').onpointerup = () => {
+  start = null;
+  if (crop.w < 20 || crop.h < 20) crop = {x:0, y:0, w:photo.width, h:photo.height};
+  drawSrc(); clean();
+};
+['#rm','#th','#dk','#ink'].forEach(s => $(s).onchange = clean);
+
+async function addMark(c, name) {
+  const kind = $('#kind').value;
+  await putMark({id:newId(), kind, data:c.toDataURL('image/png'),
+    name: name || (kind === 'sign' ? 'Signature' : 'Stamp')});
+  navigator.storage?.persist?.();
+  showLib();
+}
+$('#keep').onclick = async () => {
+  if ($('#out').width < 2) return alert('Nothing found. Lower Cleanup.');
+  await addMark($('#out'), $('#name').value.trim());
+  $('#editor').close();
+};
+
+/* ---------- draw signature ---------- */
+const sig = $('#sig'), sx = sig.getContext('2d');
+let last;
+$('#draw').onclick = () => { sx.clearRect(0,0,900,450); $('#pad').showModal(); };
+$('#clear').onclick = () => sx.clearRect(0,0,900,450);
+sig.onpointerdown = e => { last = pos(e, sig); sig.setPointerCapture(e.pointerId); };
+sig.onpointermove = e => {
+  if (!last) return;
+  const p = pos(e, sig);
+  sx.lineWidth = 6; sx.lineCap = 'round'; sx.strokeStyle = '#14327a';
+  sx.beginPath(); sx.moveTo(last.x,last.y); sx.lineTo(p.x,p.y); sx.stroke();
+  last = p;
+};
+sig.onpointerup = sig.onpointercancel = () => last = null;
+$('#useSig').onclick = async () => {
+  const t = trim(sig);
+  if (t) { await addMark(t); $('#pad').close(); }
+};
+document.querySelectorAll('.close').forEach(b => b.onclick = () => b.closest('dialog').close());
+
+/* ---------- open document ---------- */
+$('#open').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    let data;
+    if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+      data = new Uint8Array(await f.arrayBuffer());
+      await PDFLib.PDFDocument.load(data); // rejects locked files early
+    } else {
+      const c = scaled(await loadImage(f), 2200);
+      const doc = await PDFLib.PDFDocument.create();
+      const jpg = await doc.embedJpg(c.toDataURL('image/jpeg', .9));
+      const w = 595, h = w * c.height / c.width;
+      doc.addPage([w,h]).drawImage(jpg, {x:0, y:0, width:w, height:h});
+      data = await doc.save();
+    }
+    const opened = await pdfjsLib.getDocument({data:data.slice(), isEvalSupported:false}).promise;
+    bytes = data; pdf = opened; items = []; selected = null; zoom = 1;
+    fileName = f.name.replace(/\.[^.]+$/, '');
+    await render();
+  } catch (err) {
+    alert('Cannot open this file. It may be password-protected or unsupported.');
+  }
+};
+async function render() {
+  observer?.disconnect();
+  observer = new IntersectionObserver(list => list.forEach(async en => {
+    const el = en.target, c = el.querySelector('canvas');
+    el.visible = en.isIntersecting;
+    if (!el.visible) { c.width = c.height = 0; return; } // saves iPhone memory
+    const page = await pdf.getPage(+el.dataset.n);
+    const base = page.getViewport({scale:1});
+    const v = page.getViewport({scale: Math.min(2000, el.clientWidth * 2) / base.width});
+    const tmp = canvas(v.width, v.height);
+    await page.render({canvasContext:tmp.getContext('2d'), viewport:v}).promise;
+    if (!el.visible) return;
+    c.width = tmp.width; c.height = tmp.height;
+    c.getContext('2d').drawImage(tmp, 0, 0);
+  }), {rootMargin:'300px'});
+  $('#pages').innerHTML = '';
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const v = (await pdf.getPage(n)).getViewport({scale:1});
+    const el = document.createElement('div');
+    el.className = 'page'; el.dataset.n = n;
+    el.style.width = zoom * 100 + '%';
+    el.style.aspectRatio = v.width + '/' + v.height;
+    el.append(document.createElement('canvas'));
+    $('#pages').append(el);
+  }
+  items.forEach(attach);
+  document.querySelectorAll('.page').forEach(p => observer.observe(p));
+}
+$('#zi').onclick = () => { if (pdf) { zoom = Math.min(3, zoom + .5); render(); } };
+$('#zo').onclick = () => { if (pdf) { zoom = Math.max(1, zoom - .5); render(); } };
+
+/* ---------- place and move ---------- */
+function place(m) {
+  if (!pdf) return alert('Open a document first.');
+  const mid = innerHeight / 2;
+  const pages = [...document.querySelectorAll('.page')];
+  const dist = p => { const r = p.getBoundingClientRect();
+    return r.top <= mid && r.bottom >= mid ? 0 : Math.min(Math.abs(r.top-mid), Math.abs(r.bottom-mid)); };
+  const page = pages.sort((a,b) => dist(a)-dist(b))[0], r = page.getBoundingClientRect();
+  const it = {page:+page.dataset.n, data:m.data, x:Math.min(.8, .5/zoom),
+    y:Math.max(.1, Math.min(.9, (mid-r.top)/r.height)),
+    w:m.kind === 'sign' ? .3 : .25, a:0};
+  items.push(it); attach(it); select(it);
+}
+function select(it) {
+  selected = it;
+  items.forEach(i => i.el.classList.toggle('sel', i === it));
+}
+function update(it) {
+  Object.assign(it.el.style, {left:it.x*100+'%', top:it.y*100+'%', width:it.w*100+'%',
+    transform:`translate(-50%,-50%) rotate(${it.a}deg)`});
+}
+function attach(it) {
+  const el = document.createElement('div');
+  el.className = 'item' + (it === selected ? ' sel' : '');
+  el.innerHTML = '<img><span class="h del">×</span><span class="h dup">⧉</span><span class="h rot">↻</span><span class="h size">⤡</span>';
+  el.querySelector('img').src = it.data;
+  it.el = el; update(it);
+  const page = document.querySelector(`.page[data-n="${it.page}"]`);
+  page.append(el);
+  el.onpointerdown = e => {
+    e.preventDefault(); e.stopPropagation();
+    const cl = e.target.classList;
+    if (cl.contains('del')) { el.remove(); items = items.filter(i => i !== it); return; }
+    if (cl.contains('dup')) {
+      const n = {...it, x:it.x+.05, y:it.y+.05};
+      items.push(n); attach(n); select(n); return;
+    }
+    select(it);
+    const r = page.getBoundingClientRect(), s = {...it};
+    const cx = r.left + it.x*r.width, cy = r.top + it.y*r.height;
+    const d0 = Math.hypot(e.clientX-cx, e.clientY-cy) || 1;
+    const a0 = Math.atan2(e.clientY-cy, e.clientX-cx);
+    el.setPointerCapture(e.pointerId);
+    el.onpointermove = m => {
+      if (cl.contains('size'))
+        it.w = Math.max(.04, Math.min(1, s.w * Math.hypot(m.clientX-cx, m.clientY-cy) / d0));
+      else if (cl.contains('rot'))
+        it.a = s.a + (Math.atan2(m.clientY-cy, m.clientX-cx) - a0) * 180 / Math.PI;
+      else {
+        it.x = Math.max(0, Math.min(1, s.x + (m.clientX-e.clientX)/r.width));
+        it.y = Math.max(0, Math.min(1, s.y + (m.clientY-e.clientY)/r.height));
+      }
+      update(it);
+    };
+    el.onpointerup = el.onpointercancel = () => el.onpointermove = null;
+  };
+}
+$('#pages').onpointerdown = () => { if (items.length) select(null); };
+
+/* ---------- export ---------- */
+$('#save').onclick = async () => {
+  if (!pdf) return alert('Open a document first.');
+  try {
+    const doc = await PDFLib.PDFDocument.load(bytes), cache = {};
+    for (const it of items) {
+      const img = cache[it.data] ||= await doc.embedPng(it.data);
+      const v = (await pdf.getPage(it.page)).getViewport({scale:1});
+      const w = it.w * v.width, h = w * img.height / img.width, a = it.a * Math.PI / 180;
+      const point = (dx, dy) => v.convertToPdfPoint(
+        it.x*v.width + dx*Math.cos(a) - dy*Math.sin(a),
+        it.y*v.height + dx*Math.sin(a) + dy*Math.cos(a));
+      const bl = point(-w/2, h/2), br = point(w/2, h/2), tl = point(-w/2, -h/2);
+      doc.getPage(it.page-1).drawImage(img, {
+        x:bl[0], y:bl[1],
+        width:Math.hypot(br[0]-bl[0], br[1]-bl[1]),
+        height:Math.hypot(tl[0]-bl[0], tl[1]-bl[1]),
+        rotate:PDFLib.degrees(Math.atan2(br[1]-bl[1], br[0]-bl[0]) * 180 / Math.PI)
+      });
+    }
+    ready(new File([await doc.save()], fileName + '-signed.pdf', {type:'application/pdf'}));
+  } catch (err) { alert('Could not save: ' + err.message); }
+};
+function ready(file) { outFile = file; $('#ready').showModal(); }
+$('#share').onclick = async () => {
+  if (navigator.canShare?.({files:[outFile]})) {
+    try { await navigator.share({files:[outFile]}); } catch (e) {}
+  } else {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(outFile); a.download = outFile.name; a.click();
+  }
+};
+
+/* ---------- backup ---------- */
+$('#backup').onclick = async () =>
+  ready(new File([JSON.stringify(await allMarks())], 'signstamp-backup.json', {type:'application/json'}));
+$('#restore').onchange = async e => {
+  try {
+    for (const m of JSON.parse(await e.target.files[0].text()))
+      if (m.id && String(m.data).startsWith('data:image/png')) await putMark(m);
+    showLib();
+  } catch (err) { alert('Invalid backup file.'); }
+  e.target.value = '';
+};
+
+showLib();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
